@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Verkada Flood Camera Thumbnail Dashboard</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #111827;
+      --panel2: #1f2937;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --line: rgba(255,255,255,.12);
+      --good: #22c55e;
+      --warn: #f59e0b;
+      --bad: #ef4444;
+      --btn: #2563eb;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: Arial, Helvetica, sans-serif; background: linear-gradient(135deg, #0f172a, #111827); color: var(--text); }
+    header { padding: 24px; border-bottom: 1px solid var(--line); }
+    h1 { margin: 0 0 8px; font-size: 24px; }
+    .sub { color: var(--muted); font-size: 14px; }
+    .wrap { padding: 24px; max-width: 1300px; margin: 0 auto; }
+    .controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; background: rgba(255,255,255,.04); padding: 16px; border: 1px solid var(--line); border-radius: 16px; margin-bottom: 20px; }
+    select, button { border: 0; border-radius: 10px; padding: 10px 12px; font-size: 14px; }
+    select { background: white; color: #111827; }
+    button { background: var(--btn); color: white; cursor: pointer; }
+    button.secondary { background: var(--panel2); }
+    button:disabled { opacity: .55; cursor: not-allowed; }
+    .message { color: var(--muted); font-size: 14px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 16px; }
+    .card { background: rgba(255,255,255,.045); border: 1px solid var(--line); border-radius: 18px; overflow: hidden; box-shadow: 0 10px 30px rgba(0,0,0,.18); }
+    .thumb { width: 100%; aspect-ratio: 16 / 9; background: #020617; display: flex; align-items: center; justify-content: center; color: var(--muted); }
+    .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .body { padding: 14px; }
+    .title { font-weight: 700; margin-bottom: 6px; }
+    .meta { color: var(--muted); font-size: 13px; line-height: 1.5; }
+    .status { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 700; padding: 5px 9px; border-radius: 999px; margin: 8px 0; }
+    .current { background: rgba(34,197,94,.18); color: #86efac; }
+    .stale { background: rgba(245,158,11,.18); color: #fcd34d; }
+    .failed, .not_yet_run { background: rgba(239,68,68,.18); color: #fca5a5; }
+    .error { margin-top: 8px; color: #fecaca; font-size: 12px; word-break: break-word; }
+    a { color: #93c5fd; }
+    .footer { margin-top: 20px; color: var(--muted); font-size: 12px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Verkada Flood Camera Thumbnail Dashboard</h1>
+    <div class="sub">Latest thumbnails, upload times, camera status, and pull interval control.</div>
+  </header>
+
+  <main class="wrap">
+    <section class="controls">
+      <label for="interval">Pull interval:</label>
+      <select id="interval">
+        <option value="15">15 minutes</option>
+        <option value="30">30 minutes</option>
+        <option value="45">45 minutes</option>
+        <option value="60">60 minutes</option>
+      </select>
+      <button id="saveBtn">Save interval</button>
+      <button class="secondary" id="runBtn">Run now</button>
+      <button class="secondary" id="refreshBtn">Refresh</button>
+      <span class="message" id="message">Loading…</span>
+    </section>
+
+    <section class="grid" id="grid"></section>
+    <div class="footer" id="footer"></div>
+  </main>
+
+<script>
+  // After SAM deploy, paste the DashboardApiUrl output below.
+  // Example: const API_BASE_URL = "https://abc123.execute-api.us-west-2.amazonaws.com";
+  const API_BASE_URL = "PASTE_DASHBOARD_API_URL_HERE";
+
+  const grid = document.getElementById('grid');
+  const message = document.getElementById('message');
+  const footer = document.getElementById('footer');
+  const intervalSelect = document.getElementById('interval');
+  const saveBtn = document.getElementById('saveBtn');
+  const runBtn = document.getElementById('runBtn');
+  const refreshBtn = document.getElementById('refreshBtn');
+
+  function checkApiBaseUrl() {
+    if (!API_BASE_URL || API_BASE_URL.includes('PASTE_')) {
+      message.textContent = 'Paste your DashboardApiUrl into dashboard.html first.';
+      grid.innerHTML = '<div class="card"><div class="body">Open dashboard.html and replace PASTE_DASHBOARD_API_URL_HERE with the DashboardApiUrl from SAM deploy.</div></div>';
+      return false;
+    }
+    return true;
+  }
+
+  function formatTime(iso) {
+    if (!iso) return 'Not yet uploaded';
+    const d = new Date(iso);
+    return d.toLocaleString([], { dateStyle: 'short', timeStyle: 'medium' });
+  }
+
+  function statusLabel(status) {
+    if (status === 'current') return '✅ Current';
+    if (status === 'stale') return '⚠️ Stale';
+    if (status === 'failed') return '❌ Failed';
+    return 'Not yet run';
+  }
+
+  async function loadStatus() {
+    if (!checkApiBaseUrl()) return;
+    message.textContent = 'Loading…';
+    try {
+      const res = await fetch(`${API_BASE_URL}/status`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      intervalSelect.value = String(data.config.interval_minutes || 15);
+      render(data);
+      message.textContent = 'Updated.';
+    } catch (err) {
+      message.textContent = `Could not load status: ${err.message}`;
+    }
+  }
+
+  function render(data) {
+    const cacheBuster = Date.now();
+    grid.innerHTML = '';
+    for (const cam of data.cameras || []) {
+      const card = document.createElement('article');
+      card.className = 'card';
+      const imgSrc = cam.latest_url ? `${cam.latest_url}?t=${cacheBuster}` : '';
+      card.innerHTML = `
+        <div class="thumb">${imgSrc ? `<img src="${imgSrc}" alt="${cam.camera_name}" onerror="this.parentElement.textContent='No thumbnail yet'">` : 'No thumbnail yet'}</div>
+        <div class="body">
+          <div class="title">${cam.camera_name}</div>
+          <div class="status ${cam.status}">${statusLabel(cam.status)}</div>
+          <div class="meta">
+            Uploaded: ${formatTime(cam.last_uploaded_utc)}<br>
+            Pulled: ${formatTime(cam.last_pulled_utc || cam.last_attempt_utc)}<br>
+            Age: ${cam.age_minutes == null ? '—' : cam.age_minutes + ' minutes'}<br>
+            Slug: ${cam.camera_slug}<br>
+            ${cam.latest_url ? `<a href="${cam.latest_url}" target="_blank">Open latest image URL</a>` : ''}
+          </div>
+          ${cam.error ? `<div class="error">${cam.error}</div>` : ''}
+        </div>`;
+      grid.appendChild(card);
+    }
+    footer.textContent = `Dashboard generated at ${formatTime(data.generated_at_utc)}. Effective pull interval: ${data.config.interval_minutes} minutes.`;
+  }
+
+  async function saveInterval() {
+    if (!checkApiBaseUrl()) return;
+    saveBtn.disabled = true;
+    message.textContent = 'Saving interval…';
+    try {
+      const interval = Number(intervalSelect.value);
+      const res = await fetch(`${API_BASE_URL}/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ interval_minutes: interval })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      message.textContent = `Interval saved: ${interval} minutes.`;
+      await loadStatus();
+    } catch (err) {
+      message.textContent = `Could not save interval: ${err.message}`;
+    } finally {
+      saveBtn.disabled = false;
+    }
+  }
+
+  async function runNow() {
+    if (!checkApiBaseUrl()) return;
+    runBtn.disabled = true;
+    message.textContent = 'Running now… this may take a minute.';
+    try {
+      const res = await fetch(`${API_BASE_URL}/run-now`, { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      message.textContent = `Run complete: ${data.success_count || 0} succeeded, ${data.failure_count || 0} failed.`;
+      await loadStatus();
+    } catch (err) {
+      message.textContent = `Run failed: ${err.message}`;
+    } finally {
+      runBtn.disabled = false;
+    }
+  }
+
+  saveBtn.addEventListener('click', saveInterval);
+  runBtn.addEventListener('click', runNow);
+  refreshBtn.addEventListener('click', loadStatus);
+
+  loadStatus();
+  setInterval(loadStatus, 60 * 1000);
+</script>
+</body>
+</html>

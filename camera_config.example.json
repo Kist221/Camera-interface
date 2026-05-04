@@ -1,0 +1,5 @@
+[
+  {"id": "VERKADA_CAMERA_ID_1", "name": "Flood Camera 01", "slug": "flood-camera-01"},
+  {"id": "VERKADA_CAMERA_ID_2", "name": "Flood Camera 02", "slug": "flood-camera-02"},
+  {"id": "VERKADA_CAMERA_ID_3", "name": "Flood Camera 03", "slug": "flood-camera-03"}
+]

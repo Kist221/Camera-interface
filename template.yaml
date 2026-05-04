@@ -1,0 +1,189 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Verkada thumbnail puller with web dashboard, adjustable interval, S3, CloudFront, and DynamoDB status
+
+Parameters:
+  VerkadaApiKey:
+    Type: String
+    NoEcho: true
+    Description: Top-level Verkada API key
+  CameraConfigJson:
+    Type: String
+    Description: JSON list of cameras, e.g. [{"id":"...","name":"Cam 1"}]
+  DefaultIntervalMinutes:
+    Type: Number
+    Default: 15
+    AllowedValues: [15, 30, 45, 60]
+    Description: Initial dashboard interval. Lambda wakes every 15 minutes and only pulls when this interval has elapsed.
+  ThumbnailResolution:
+    Type: String
+    Default: low-res
+    AllowedValues: [low-res, hi-res]
+  SaveHistory:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 300
+    MemorySize: 512
+
+Resources:
+  ThumbnailBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteHistoricalImagesAfterOneYear
+            Status: Enabled
+            Prefix: history/
+            ExpirationInDays: 365
+      CorsConfiguration:
+        CorsRules:
+          - AllowedMethods: [GET, HEAD]
+            AllowedOrigins: ['*']
+            AllowedHeaders: ['*']
+
+  StatusTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+
+  CloudFrontOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${AWS::StackName}-oac'
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  ThumbnailDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub '${AWS::StackName} Verkada thumbnail distribution'
+        Origins:
+          - Id: S3Origin
+            DomainName: !GetAtt ThumbnailBucket.RegionalDomainName
+            S3OriginConfig: {}
+            OriginAccessControlId: !GetAtt CloudFrontOriginAccessControl.Id
+        DefaultCacheBehavior:
+          TargetOriginId: S3Origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          ForwardedValues:
+            QueryString: true
+            Cookies:
+              Forward: none
+          DefaultTTL: 0
+          MinTTL: 0
+          MaxTTL: 60
+        PriceClass: PriceClass_100
+
+  ThumbnailBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ThumbnailBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontRead
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub '${ThumbnailBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub 'arn:aws:cloudfront::${AWS::AccountId}:distribution/${ThumbnailDistribution}'
+
+  DashboardApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins:
+          - '*'
+        AllowHeaders:
+          - Content-Type
+          - Authorization
+        AllowMethods:
+          - GET
+          - POST
+          - OPTIONS
+
+  ThumbnailFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: lambda_function.lambda_handler
+      Environment:
+        Variables:
+          VERKADA_API_KEY: !Ref VerkadaApiKey
+          S3_BUCKET: !Ref ThumbnailBucket
+          STATUS_TABLE: !Ref StatusTable
+          CAMERA_CONFIG_JSON: !Ref CameraConfigJson
+          VERKADA_REGION: api
+          THUMBNAIL_RESOLUTION: !Ref ThumbnailResolution
+          SAVE_HISTORY: !Ref SaveHistory
+          DEFAULT_INTERVAL_MINUTES: !Ref DefaultIntervalMinutes
+          PUBLIC_IMAGE_BASE_URL: !Sub 'https://${ThumbnailDistribution.DomainName}'
+      Policies:
+        - S3WritePolicy:
+            BucketName: !Ref ThumbnailBucket
+        - DynamoDBCrudPolicy:
+            TableName: !Ref StatusTable
+      Events:
+        ScheduledEvery15Minutes:
+          Type: Schedule
+          Properties:
+            Schedule: rate(15 minutes)
+            Enabled: true
+        GetStatus:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref DashboardApi
+            Path: /status
+            Method: GET
+        SetConfig:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref DashboardApi
+            Path: /config
+            Method: POST
+        RunNow:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref DashboardApi
+            Path: /run-now
+            Method: POST
+
+Outputs:
+  BucketName:
+    Description: S3 bucket storing latest and historical images
+    Value: !Ref ThumbnailBucket
+  CloudFrontDomain:
+    Description: CloudFront domain for public image delivery. Latest image URLs are /latest/<camera-slug>.jpg
+    Value: !GetAtt ThumbnailDistribution.DomainName
+  DashboardApiUrl:
+    Description: API base URL for the dashboard. Paste this into dashboard.html as API_BASE_URL.
+    Value: !Sub 'https://${DashboardApi}.execute-api.${AWS::Region}.amazonaws.com'
+  ExampleLatestUrl:
+    Description: Example URL format for NovaStar
+    Value: !Sub 'https://${ThumbnailDistribution.DomainName}/latest/flood-camera-01.jpg'
